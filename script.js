@@ -25,7 +25,7 @@ const STATE = { siswa:[], absensi:[], pelanggaran:[], konseling:[], kolaborasi:[
    situs ini (lihat PANDUAN-UPDATE.md), supaya guru mapel tidak perlu tahu atau
    menempel URL Apps Script sama sekali. Kalau dikosongkan, layar Admin BK tetap
    bisa mengisi URL secara manual seperti sebelumnya (mode lama tidak rusak). */
-const DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbzoKHicKlqKaY52-K9bwKcaMNMYnGHSYffVyWIYsDdtLsy8sDgkGmUiBlHtMyZkQUBYvg/exec';
+const DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbwJoWTta6WKA8xiUBOAUJZa3DbgisiZiso4-dL_QSNWa_LK1BvvaDjX2byPewt4MRRD-Q/exec';
 
 /* URL Web App yang pernah tersimpan di browser (localStorage) dulu SELALU menang atas
    DEFAULT_API_URL, jadi setelah URL di file ini diganti, browser yang sudah pernah login
@@ -138,6 +138,15 @@ const RealAdapter = {
     if (!json.ok) throw new Error(json.error || 'Gagal mengambil data');
     return json.data;
   },
+  /* Ambil kolom berat (Foto siswa / TTD / Bukti Foto) per potongan kecil — lihat
+     getHeavyChunk() di Code.gs. getAllBatch sengaja TIDAK membawa kolom ini supaya
+     muat awal tetap cepat walau datanya ribuan. */
+  async getHeavy(type, offset){
+    const res = await fetch(API_URL, { method:'POST', body: JSON.stringify({ action:'getHeavy', type, offset, token: API_TOKEN }) });
+    const json = await res.json();
+    if (!json.ok) throw new Error(json.error || 'Gagal mengambil foto/tanda tangan');
+    return json.data;
+  },
   async create(type, data){
     const res = await fetch(API_URL, { method:'POST', body: JSON.stringify({ action:'create', type, data, token: API_TOKEN }) });
     const json = await res.json();
@@ -244,6 +253,7 @@ const DemoAdapter = {
   read(type){ return JSON.parse(localStorage.getItem(this.key(type)) || '[]'); },
   write(type, arr){ localStorage.setItem(this.key(type), JSON.stringify(arr)); },
   async getAll(type){ return this.read(type); },
+  async getHeavy(){ return { items: [], next: null }; }, // mode demo: data sudah lengkap
   /* Padanan getAllBatch di RealAdapter, supaya kode loadAll() bisa sama untuk kedua mode. */
   async getAllBatch(){
     const out = {};
@@ -507,14 +517,162 @@ async function loadAll(){
     STATE.siswaLulus = data.siswaLulus || [];
     applySettingsFromServer(data.pengaturan || {});
     applyProfileFromServer(data._me);
+    resetHeavyState();
     populateClassFilters();
     renderCurrentPage();
     renderDashboard();
+    startHeavyHydration(); // foto/TTD diambil di latar belakang, tidak memblokir tampilan
   }catch(err){
     toast('Gagal memuat data: ' + err.message, 'error');
   }finally{
     showLoading(false);
   }
+}
+
+/* ---------------- KOLOM BERAT (Foto / TTD / Bukti Foto) ----------------
+   Server tidak lagi mengirim kolom base64 ini di getAllBatch. Setelah daftar
+   tampil, kolom itu diambil per potongan kecil (getHeavy) dan digabung ke STATE.
+   Sebelum form edit / cetak kartu / laporan dibuka, ensureHeavyLoaded() dipakai
+   supaya TIDAK ada simpan yang tidak sengaja menimpa foto/TTD dengan kosong. */
+const HEAVY_FIELD = { siswa:'Foto', konseling:'TTD', kolaborasi:'BuktiFoto' };
+const HEAVY_STATE = {};
+let HEAVY_GEN = 0;
+let heavyWarned = false;
+let heavyRerenderTimer = null;
+
+function resetHeavyState(){
+  HEAVY_GEN++;
+  Object.keys(HEAVY_FIELD).forEach(t => { HEAVY_STATE[t] = { done:false, promise:null }; });
+}
+resetHeavyState();
+
+function heavyReadable(type){
+  if (USER_ROLE === 'admin' || USER_ROLE === 'konselor') return true;
+  if (USER_ROLE === 'guru') return type === 'siswa';
+  return false;
+}
+
+function scheduleHeavyRerender(){
+  if (heavyRerenderTimer) return;
+  heavyRerenderTimer = setTimeout(() => {
+    heavyRerenderTimer = null;
+    if (document.querySelector('#modalBackdrop.open')) return; // jangan ganggu form yang sedang terbuka
+    renderCurrentPage();
+  }, 500);
+}
+
+function hydrateHeavy(type){
+  const st = HEAVY_STATE[type];
+  if (!st) return Promise.resolve();
+  if (st.done) return Promise.resolve();
+  if (st.promise) return st.promise;
+  if (!heavyReadable(type)){ st.done = true; return Promise.resolve(); }
+  const gen = HEAVY_GEN;
+  const field = HEAVY_FIELD[type];
+  st.promise = (async () => {
+    try{
+      let offset = 0, guard = 0;
+      while (offset !== null && offset !== undefined && guard++ < 5000){
+        if (gen !== HEAVY_GEN) return; // data sudah dimuat ulang, hentikan yang lama
+        const res = await adapter.getHeavy(type, offset);
+        if (gen !== HEAVY_GEN) return;
+        if (res && res.items && res.items.length){
+          const byId = new Map(STATE[type].map(o => [String(o.ID), o]));
+          res.items.forEach(it => {
+            const o = byId.get(String(it.id));
+            if (o && !o[field]) o[field] = it.v;
+          });
+          if (type === 'siswa' && currentPage === 'siswa') scheduleHeavyRerender();
+        }
+        offset = res ? res.next : null;
+      }
+      st.done = true;
+    }catch(err){
+      // Backend lama (belum punya getHeavy) tetap mengirim Foto/TTD lengkap di getAllBatch,
+      // jadi aman dianggap selesai. Error lain (jaringan dsb) -> TIDAK selesai.
+      if (/tidak dikenal/i.test(String(err && err.message))) st.done = true;
+      else throw err;
+    }finally{
+      st.promise = null;
+    }
+  })();
+  return st.promise;
+}
+
+function startHeavyHydration(){
+  (async () => {
+    for (const t of ['siswa', 'konseling', 'kolaborasi']){
+      try{ await hydrateHeavy(t); }
+      catch(err){
+        console.warn('Gagal memuat ' + HEAVY_FIELD[t] + ':', err);
+        if (!heavyWarned){ heavyWarned = true; toast('Foto/tanda tangan belum termuat sepenuhnya. Klik Refresh untuk mencoba lagi.', 'error'); }
+      }
+    }
+    renderCurrentPage();
+  })();
+}
+
+/* Pastikan kolom berat tipe-tipe ini sudah termuat penuh. Melempar error kalau gagal. */
+async function ensureHeavyLoaded(types){
+  const list = (types || Object.keys(HEAVY_FIELD)).filter(t => HEAVY_STATE[t] && !HEAVY_STATE[t].done && heavyReadable(t));
+  if (!list.length) return;
+  showLoading(true);
+  try{ await Promise.all(list.map(hydrateHeavy)); }
+  finally{ showLoading(false); }
+}
+
+/* ---------------- PAGINASI TAMPILAN (anti-lemot untuk data ribuan) ----------------
+   Merender ribuan baris sekaligus (apalagi dengan foto base64) membuat browser
+   macet. Tampilkan PAGE_STEP baris dulu; sisanya lewat tombol "Tampilkan lagi".
+   Filter/pencarian tetap bekerja pada SELURUH data, hanya tampilannya yang dipotong. */
+const PAGE_STEP = 100;
+const PAGER = {};
+const PAGER_RENDERERS = {};
+function pagerSlice(key, rows, sig){
+  const st = PAGER[key] || (PAGER[key] = { limit: PAGE_STEP, sig: '' });
+  if (st.sig !== sig){ st.sig = sig; st.limit = PAGE_STEP; } // filter berubah -> mulai dari awal
+  return rows.length > st.limit ? rows.slice(0, st.limit) : rows;
+}
+function renderPagerFooter(key, anchorEl, total, shown){
+  let el = document.getElementById('pager-' + key);
+  if (!el){
+    el = document.createElement('div');
+    el.id = 'pager-' + key;
+    el.className = 'pager-footer';
+    el.style.cssText = 'display:flex;gap:10px;align-items:center;justify-content:center;flex-wrap:wrap;padding:12px;font-size:13px';
+    anchorEl.insertAdjacentElement('afterend', el);
+  }
+  if (shown >= total){ el.style.display = 'none'; el.innerHTML = ''; return; }
+  el.style.display = 'flex';
+  el.innerHTML = `<span class="muted">Menampilkan <b>${shown}</b> dari <b>${total}</b></span>
+    <button type="button" class="btn btn-ghost btn-sm" data-pager="${key}" data-mode="more">Tampilkan ${PAGE_STEP} lagi</button>
+    <button type="button" class="btn btn-ghost btn-sm" data-pager="${key}" data-mode="all">Tampilkan semua</button>`;
+}
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-pager]');
+  if (!b) return;
+  const key = b.dataset.pager, st = PAGER[key], fn = PAGER_RENDERERS[key];
+  if (!st || !fn) return;
+  if (b.dataset.mode === 'all'){
+    if (!confirm('Menampilkan semua baris sekaligus bisa membuat halaman lambat bila datanya ribuan. Lanjutkan?')) return;
+    st.limit = Infinity;
+  } else st.limit += PAGE_STEP;
+  fn();
+});
+/* Bandingkan tanggal (terbaru dulu). Format yyyy-mm-dd dibandingkan sebagai teks —
+   jauh lebih cepat daripada new Date() di dalam sort() untuk ribuan baris. */
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}/;
+function cmpDateDesc(a, b){
+  const x = String(a.Tanggal || ''), y = String(b.Tanggal || '');
+  if (ISO_DATE_RE.test(x) && ISO_DATE_RE.test(y)) return y < x ? -1 : (y > x ? 1 : 0);
+  return new Date(b.Tanggal) - new Date(a.Tanggal);
+}
+/* Kata kunci pencarian: dipakai saat fungsi render dipanggil dari event filter
+   (yang mengirim objek Event, bukan teks pencarian). */
+function searchQueryOf(q){
+  if (typeof q === 'string') return q || undefined;
+  const el = document.getElementById('globalSearch');
+  return ((el && el.value) || '').trim().toLowerCase() || undefined;
 }
 
 /* Terapkan Profil Sekolah yang datang dari server (Google Sheet / mode demo) dan
@@ -1203,6 +1361,7 @@ function renderActivityList(){
    supaya centang tidak hilang tiap kali tabel digambar ulang (mis. saat mengetik
    di kolom pencarian). */
 const SISWA_SELECTED = new Set();
+let SISWA_FILTERED_IDS = [];
 
 function renderSiswa(){
   // Kata kunci selalu dibaca langsung dari kotak pencarian, jadi konsisten walau
@@ -1233,13 +1392,20 @@ function renderSiswa(){
   if (!rows.length){
     tbody.innerHTML = '';
     emptyState.style.display = 'block';
+    renderPagerFooter('siswa', $('#tableSiswa'), 0, 0);
     updateSiswaFooter(rows, kelas, q);
     updateSiswaBulkUI(rows);
     return;
   }
   emptyState.style.display = 'none';
-  tbody.innerHTML = rows.map(s => {
-    const pelanggaranCount = STATE.pelanggaran.filter(p => String(p.SiswaID)===String(s.ID)).length;
+  SISWA_FILTERED_IDS = rows.map(s => String(s.ID)); // untuk "pilih semua" (seluruh hasil filter, bukan hanya yang tampil)
+  PAGER_RENDERERS.siswa = renderSiswa;
+  const shownRows = pagerSlice('siswa', rows, kelas + '|' + q);
+  // Hitung pelanggaran per siswa SEKALI (sebelumnya difilter ulang untuk tiap siswa = O(siswa x pelanggaran)).
+  const pelCount = new Map();
+  STATE.pelanggaran.forEach(p => { const k = String(p.SiswaID); pelCount.set(k, (pelCount.get(k) || 0) + 1); });
+  tbody.innerHTML = shownRows.map(s => {
+    const pelanggaranCount = pelCount.get(String(s.ID)) || 0;
     const status = pelanggaranCount >= 3 ? { txt:'Perlu Perhatian', cls:'danger' } : pelanggaranCount >= 1 ? { txt:'Pemantauan', cls:'amber' } : { txt:'Baik', cls:'success' };
     const checked = SISWA_SELECTED.has(String(s.ID));
     return `<tr${checked ? ' class="row-selected"' : ''}>
@@ -1261,6 +1427,7 @@ function renderSiswa(){
           </div></td>
     </tr>`;
   }).join('');
+  renderPagerFooter('siswa', $('#tableSiswa').closest('table'), rows.length, shownRows.length);
   updateSiswaFooter(rows, kelas, q);
   updateSiswaBulkUI(rows);
 }
@@ -1307,8 +1474,8 @@ document.addEventListener('change', (e) => {
     t.closest('tr')?.classList.toggle('row-selected', t.checked);
     renderSiswa(); // segarkan tombol/pilih-semua (centang tetap karena disimpan di SISWA_SELECTED)
   } else if (t.id === 'siswaCheckAll'){
-    $all('#tableSiswa .siswa-check').forEach(cb => {
-      if (t.checked) SISWA_SELECTED.add(String(cb.dataset.id)); else SISWA_SELECTED.delete(String(cb.dataset.id));
+    SISWA_FILTERED_IDS.forEach(id => {
+      if (t.checked) SISWA_SELECTED.add(id); else SISWA_SELECTED.delete(id);
     });
     renderSiswa();
   }
@@ -1337,19 +1504,23 @@ $('#filterKelasSiswa').addEventListener('change', () => renderSiswa());
 
 /* ---------------- ABSENSI ---------------- */
 function renderAbsensi(searchQuery){
+  searchQuery = searchQueryOf(searchQuery);
   const tgl = $('#filterTglAbsensi').value;
   const kelas = $('#filterKelasAbsensi').value;
   const status = $('#filterStatusAbsensi').value;
   let rows = STATE.absensi.filter(a => (!tgl || a.Tanggal===tgl) && (!kelas || a.Kelas===kelas) && (!status || a.Status===status));
   if (searchQuery) rows = rows.filter(a => (a.Nama||'').toLowerCase().includes(searchQuery) || (a.Keterangan||'').toLowerCase().includes(searchQuery));
-  rows.sort((a,b)=> new Date(b.Tanggal)-new Date(a.Tanggal));
+  rows.sort(cmpDateDesc);
   renderAbsensiChart('chartAbsensiPage', rows);
   const tbody = $('#tableAbsensi tbody');
   const emptyState = $('#page-absensi .empty-state');
-  if (!rows.length){ tbody.innerHTML=''; emptyState.style.display='block'; return; }
+  if (!rows.length){ tbody.innerHTML=''; emptyState.style.display='block'; renderPagerFooter('absensi', $('#tableAbsensi'), 0, 0); return; }
   emptyState.style.display='none';
+  PAGER_RENDERERS.absensi = renderAbsensi;
+  const shownRows = pagerSlice('absensi', rows, [tgl, kelas, status, searchQuery || ''].join('|'));
+  renderPagerFooter('absensi', $('#tableAbsensi'), rows.length, shownRows.length);
   const badgeCls = { Hadir:'success', Sakit:'info', Izin:'amber', Alpa:'danger' };
-  tbody.innerHTML = rows.map(a => `<tr>
+  tbody.innerHTML = shownRows.map(a => `<tr>
       <td>${fmtDate(a.Tanggal)}</td><td>${escapeHtml(a.Nama||'-')}</td><td>${escapeHtml(a.Kelas||'-')}</td>
       <td><span class="badge badge--${badgeCls[a.Status]||'muted'}">${escapeHtml(a.Status||'-')}</span></td>
       <td>${escapeHtml(a.Keterangan||'-')}</td>
@@ -1363,16 +1534,20 @@ function renderAbsensi(searchQuery){
 
 /* ---------------- PELANGGARAN ---------------- */
 function renderPelanggaran(searchQuery){
+  searchQuery = searchQueryOf(searchQuery);
   const kelas = $('#filterKelasPelanggaran').value;
   const bulan = $('#filterBulanPelanggaran').value; // yyyy-mm
   let rows = STATE.pelanggaran.filter(p => (!kelas || p.Kelas===kelas) && (!bulan || (p.Tanggal||'').startsWith(bulan)));
   if (searchQuery) rows = rows.filter(p => (p.Nama||'').toLowerCase().includes(searchQuery) || (p.JenisPelanggaran||'').toLowerCase().includes(searchQuery));
-  rows.sort((a,b)=> new Date(b.Tanggal)-new Date(a.Tanggal));
+  rows.sort(cmpDateDesc);
   const tbody = $('#tablePelanggaran tbody');
   const emptyState = $('#page-pelanggaran .empty-state');
-  if (!rows.length){ tbody.innerHTML=''; emptyState.style.display='block'; return; }
+  if (!rows.length){ tbody.innerHTML=''; emptyState.style.display='block'; renderPagerFooter('pelanggaran', $('#tablePelanggaran'), 0, 0); return; }
   emptyState.style.display='none';
-  tbody.innerHTML = rows.map(p => `<tr>
+  PAGER_RENDERERS.pelanggaran = renderPelanggaran;
+  const shownRows = pagerSlice('pelanggaran', rows, [kelas, bulan, searchQuery || ''].join('|'));
+  renderPagerFooter('pelanggaran', $('#tablePelanggaran'), rows.length, shownRows.length);
+  tbody.innerHTML = shownRows.map(p => `<tr>
       <td>${fmtDate(p.Tanggal)}</td><td>${escapeHtml(p.Nama||'-')}</td><td>${escapeHtml(p.Kelas||'-')}</td>
       <td>${escapeHtml(p.JenisPelanggaran||'-')}</td>
       <td><span class="badge badge--danger">${escapeHtml(p.Poin||0)} poin</span></td>
@@ -1395,13 +1570,17 @@ function konselingDisplayNis(k){
 }
 
 function renderKonseling(searchQuery){
+  searchQuery = searchQueryOf(searchQuery);
   const kelas = $('#filterKelasKonseling').value;
   let rows = STATE.konseling.filter(k => !kelas || k.Kelas===kelas);
   if (searchQuery) rows = rows.filter(k => (k.Nama||'').toLowerCase().includes(searchQuery) || (k.Topik||'').toLowerCase().includes(searchQuery) || konselingDisplayNis(k).toLowerCase().includes(searchQuery));
-  rows.sort((a,b)=> new Date(b.Tanggal)-new Date(a.Tanggal));
+  rows.sort(cmpDateDesc);
   const list = $('#listKonseling');
   $('#emptyKonseling').style.display = rows.length ? 'none' : 'block';
-  list.innerHTML = rows.map(k => `
+  PAGER_RENDERERS.konseling = renderKonseling;
+  const shownRows = pagerSlice('konseling', rows, [kelas, searchQuery || ''].join('|'));
+  renderPagerFooter('konseling', list, rows.length, shownRows.length);
+  list.innerHTML = shownRows.map(k => `
     <div class="entry-card">
       <div class="entry-card-head">
         <div class="entry-avatar-row">
@@ -1426,13 +1605,17 @@ $('#filterKelasKonseling').addEventListener('change', renderKonseling);
 
 /* ---------------- KOLABORASI (card list) ---------------- */
 function renderKolaborasi(searchQuery){
+  searchQuery = searchQueryOf(searchQuery);
   const jenis = $('#filterJenisKolaborasi').value;
   let rows = STATE.kolaborasi.filter(k => !jenis || k.Jenis===jenis);
   if (searchQuery) rows = rows.filter(k => (k.Nama||'').toLowerCase().includes(searchQuery) || (k.Jenis||'').toLowerCase().includes(searchQuery));
-  rows.sort((a,b)=> new Date(b.Tanggal)-new Date(a.Tanggal));
+  rows.sort(cmpDateDesc);
   const list = $('#listKolaborasi');
   $('#emptyKolaborasi').style.display = rows.length ? 'none' : 'block';
-  list.innerHTML = rows.map(k => `
+  PAGER_RENDERERS.kolaborasi = renderKolaborasi;
+  const shownRows = pagerSlice('kolaborasi', rows, [jenis, searchQuery || ''].join('|'));
+  renderPagerFooter('kolaborasi', list, rows.length, shownRows.length);
+  list.innerHTML = shownRows.map(k => `
     <div class="entry-card">
       <div class="entry-card-head">
         <div class="entry-avatar-row">
@@ -1609,7 +1792,16 @@ const FORM_CONFIG = {
 };
 
 /* ---------------- MODAL FORM ---------------- */
-function openForm(type, id, prefill){
+async function openForm(type, id, prefill){
+  // Edit data yang punya kolom berat: tunggu sampai Foto/TTD/BuktiFoto termuat, kalau tidak
+  // form akan kosong dan menyimpannya bisa MENIMPA foto/TTD yang sudah ada di Sheet.
+  if (id && HEAVY_FIELD[type] && HEAVY_STATE[type] && !HEAVY_STATE[type].done){
+    try{ await ensureHeavyLoaded([type]); }
+    catch(err){ toast('Foto/tanda tangan belum selesai dimuat, coba lagi sebentar. (' + err.message + ')', 'error'); return; }
+  }
+  return openFormCore(type, id, prefill);
+}
+function openFormCore(type, id, prefill){
   const cfg = FORM_CONFIG[type];
   const existing = id ? STATE[type].find(o => String(o.ID)===String(id)) : null;
   $('#modalTitle').textContent = (existing ? 'Edit ' : 'Tambah ') + cfg.title;
@@ -1982,6 +2174,7 @@ async function ensureSiswaBarcodesBulk(students){
 async function printCardForSiswa(id){
   const s = siswaById(id);
   if (!s){ toast('Data siswa tidak ditemukan.', 'error'); return; }
+  try{ await ensureHeavyLoaded(['siswa']); }catch(err){ toast('Foto siswa belum selesai dimuat: ' + err.message, 'error'); return; }
   showLoading(true);
   try{
     await ensureSiswaBarcode(s);
@@ -2077,6 +2270,7 @@ function openBulkBarcodePrint(){
     const schoolYear = $('#bcpTahun').value.trim();
     const schoolAddress = $('#bcpAlamat').value.trim();
 
+    try{ await ensureHeavyLoaded(['siswa']); }catch(err){ toast('Foto siswa belum selesai dimuat: ' + err.message, 'error'); return; }
     showLoading(true);
     try{
       const students = ids.map(id => siswaById(id)).filter(Boolean);
@@ -3041,7 +3235,8 @@ function periodeLabel(){
   return 'Semua Tanggal';
 }
 
-$('#btnGenerateReport').addEventListener('click', () => {
+$('#btnGenerateReport').addEventListener('click', async () => {
+  try{ await ensureHeavyLoaded(); }catch(err){ toast('Foto/tanda tangan belum selesai dimuat: ' + err.message, 'error'); return; }
   const type = $('#reportType').value;
 
   if (type === 'individu'){
