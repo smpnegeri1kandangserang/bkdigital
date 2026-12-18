@@ -25,7 +25,7 @@ const STATE = { siswa:[], absensi:[], pelanggaran:[], konseling:[], kolaborasi:[
    situs ini (lihat PANDUAN-UPDATE.md), supaya guru mapel tidak perlu tahu atau
    menempel URL Apps Script sama sekali. Kalau dikosongkan, layar Admin BK tetap
    bisa mengisi URL secara manual seperti sebelumnya (mode lama tidak rusak). */
-const DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbzdwQX4nM8jBEKC_fiLnqx18KZnFHBaGxXncleJZrJcGKK47hoUerXAUTY-MzNTNsTNMg/exec';
+const DEFAULT_API_URL = 'https://script.google.com/macros/s/AKfycbwwi6nN6lFET_2xeEla2kENUm31S1oRDZr65IEhVwMaC8ZnimFLueLgqjcQIlPuR1QvRA/exec';
 
 /* URL Web App yang pernah tersimpan di browser (localStorage) dulu SELALU menang atas
    DEFAULT_API_URL, jadi setelah URL di file ini diganti, browser yang sudah pernah login
@@ -69,6 +69,8 @@ let SCHOOL_LOGO = localStorage.getItem('bk_school_logo') || '';
    Guru BK / SURYA IHZA MAHISTA, S.Pd / NIP. -"), mengikuti format lembar absensi manual
    sekolah. Ikut tersimpan di sheet "Pengaturan" seperti profil sekolah lainnya. */
 let SCHOOL_CITY = localStorage.getItem('bk_school_city') || '';
+/* Alamat sekolah — tampil di bawah nama sekolah pada kartu pelajar QR. */
+let SCHOOL_ADDRESS = localStorage.getItem('bk_school_address') || '';
 let SCHOOL_BK_NAME = localStorage.getItem('bk_school_bk_name') || '';
 let SCHOOL_BK_NIP = localStorage.getItem('bk_school_bk_nip') || '';
 
@@ -299,6 +301,7 @@ const DemoAdapter = {
       TahunPelajaran: localStorage.getItem('bk_school_year') || '',
       LogoSekolah: localStorage.getItem('bk_school_logo') || '',
       KotaSekolah: localStorage.getItem('bk_school_city') || '',
+      AlamatSekolah: localStorage.getItem('bk_school_address') || '',
       NamaGuruBK: localStorage.getItem('bk_school_bk_name') || '',
       NipGuruBK: localStorage.getItem('bk_school_bk_nip') || ''
     };
@@ -307,6 +310,7 @@ const DemoAdapter = {
     if (data.NamaSekolah !== undefined) localStorage.setItem('bk_school_name', data.NamaSekolah);
     if (data.TahunPelajaran !== undefined) localStorage.setItem('bk_school_year', data.TahunPelajaran);
     if (data.KotaSekolah !== undefined) localStorage.setItem('bk_school_city', data.KotaSekolah);
+    if (data.AlamatSekolah !== undefined) localStorage.setItem('bk_school_address', data.AlamatSekolah);
     if (data.NamaGuruBK !== undefined) localStorage.setItem('bk_school_bk_name', data.NamaGuruBK);
     if (data.NipGuruBK !== undefined) localStorage.setItem('bk_school_bk_nip', data.NipGuruBK);
     if (data.LogoSekolah !== undefined){
@@ -522,6 +526,8 @@ function applySettingsFromServer(map){
   SCHOOL_YEAR = map.TahunPelajaran || '';
   SCHOOL_LOGO = map.LogoSekolah || '';
   SCHOOL_CITY = map.KotaSekolah || '';
+  SCHOOL_ADDRESS = map.AlamatSekolah || '';
+  localStorage.setItem('bk_school_address', SCHOOL_ADDRESS);
   SCHOOL_BK_NAME = map.NamaGuruBK || '';
   SCHOOL_BK_NIP = map.NipGuruBK || '';
   localStorage.setItem('bk_school_city', SCHOOL_CITY);
@@ -2012,6 +2018,9 @@ function openBulkBarcodePrint(){
       <div class="field"><label>Tahun Ajaran (opsional)</label>
         <input type="text" id="bcpTahun" value="${esc(savedYear)}" placeholder="Contoh: 2025/2026" />
       </div>
+      <div class="field full"><label>Alamat Sekolah (tampil di kartu)</label>
+        <input type="text" id="bcpAlamat" value="${esc(SCHOOL_ADDRESS || localStorage.getItem('bk_school_address') || '')}" placeholder="Contoh: Jl. Raya Selatan No. 113, Jakarta Selatan" />
+      </div>
     </div>
     <p class="muted" style="margin:-6px 0 14px">Siswa yang belum punya kode QR akan dibuatkan otomatis & disimpan, supaya langsung bisa dipindai di Mode Kamera. Foto siswa ikut tercetak di kartu; yang belum punya foto memakai inisial.</p>
     <div class="bulk-list-head">
@@ -2066,6 +2075,7 @@ function openBulkBarcodePrint(){
     if (!ids.length){ toast('Pilih minimal satu siswa terlebih dahulu.', 'error'); return; }
     const schoolName = $('#bcpSekolah').value.trim();
     const schoolYear = $('#bcpTahun').value.trim();
+    const schoolAddress = $('#bcpAlamat').value.trim();
 
     showLoading(true);
     try{
@@ -2075,7 +2085,7 @@ function openBulkBarcodePrint(){
       renderCurrentPage();
       closeModal();
       await new Promise(r => setTimeout(r, 30)); // beri waktu browser menutup modal sebelum kerja berat
-      printBulkBarcodeCards(students, schoolName, schoolYear, SCHOOL_LOGO);
+      printBulkBarcodeCards(students, schoolName, schoolYear, SCHOOL_LOGO, schoolAddress);
     }catch(err){
       toast(err.message, 'error');
     }finally{
@@ -2087,85 +2097,132 @@ function openBulkBarcodePrint(){
 }
 $('#btnBulkPrintBarcode').addEventListener('click', openBulkBarcodePrint);
 
-function printBulkBarcodeCards(students, schoolName, schoolYear, schoolLogo){
+/* Kartu pelajar QR — format POTRET (CR80 54 x 85,6 mm), DEPAN + BELAKANG berdampingan:
+   depan  = logo, nama & alamat sekolah, foto, nama siswa, NIS, TTL, jenis kelamin, alamat;
+   belakang = Tata Tertib Siswa + kode QR absensi. Hiasan gelombang oranye-hijau dan titik-titik
+   dibuat dari SVG/CSS (tanpa file gambar) sehingga tetap tajam saat dicetak. */
+const CARD_RULES = [
+  'Siswa wajib membawa kartu pelajar setiap saat.',
+  'Kartu ini digunakan sebagai identitas resmi sekolah.',
+  'Jika kartu hilang, segera lapor ke pihak sekolah.',
+  'Kartu tidak boleh dipindahtangankan.'
+];
+const CARD_WAVE_SVG = `<svg class="wave" viewBox="0 0 100 34" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+  <path d="M0,13 C18,3 38,1 58,9 C78,17 90,13 100,7 L100,34 L0,34 Z" fill="#E87722"/>
+  <path d="M0,17 C20,8 40,7 60,14 C80,21 92,18 100,12" fill="none" stroke="#fff" stroke-width="1.1"/>
+  <path d="M0,22 C22,15 48,28 100,17 L100,34 L0,34 Z" fill="#1F5A45"/>
+</svg>`;
+const CARD_LINES_SVG = `<svg class="bg-lines" viewBox="0 0 100 100" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+  <g fill="none" stroke="#c9d0d8" stroke-width=".35" opacity=".7">
+    <path d="M-5,38 C20,22 45,60 105,30"/><path d="M-5,43 C22,27 47,65 105,35"/>
+    <path d="M-5,48 C24,32 49,70 105,40"/><path d="M-5,53 C26,37 51,75 105,45"/>
+    <path d="M-5,58 C28,42 53,80 105,50"/><path d="M-5,63 C30,47 55,85 105,55"/>
+  </g></svg>`;
+const CARD_DOTS_HTML = `<div class="dots">${'<i></i>'.repeat(10)}</div>`;
+
+function printBulkBarcodeCards(students, schoolName, schoolYear, schoolLogo, schoolAddress){
   if (!students.length){ toast('Tidak ada siswa untuk dicetak.', 'error'); return; }
   const w = window.open('', '_blank');
   if (!w){ toast('Popup diblokir browser. Izinkan popup untuk mencetak kartu.', 'error'); return; }
-  const safe = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  w.document.write(buildCardsPrintHtml(students, schoolName, schoolYear, schoolLogo, schoolAddress));
+  w.document.close();
+}
 
-  // QR digenerate DI HALAMAN INI (library sudah pasti termuat), hasilnya (data URL gambar)
-  // ditempel langsung ke kartu — jendela cetak tidak perlu memuat apa pun lagi.
-  // Foto siswa juga data URL, jadi tampil tanpa koneksi internet.
-  // Logo: pakai yang dikirim pemanggil; kalau kosong, ambil logo sekolah yang tersimpan (semua jalur cetak jadi konsisten).
+function buildCardsPrintHtml(students, schoolName, schoolYear, schoolLogo, schoolAddress){
+  const safe = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+  // QR digenerate DI HALAMAN INI, hasilnya (data URL gambar) ditempel langsung ke kartu.
+  // Foto siswa & logo juga data URL, jadi kartu tampil tanpa koneksi internet.
   schoolLogo = schoolLogo || SCHOOL_LOGO || localStorage.getItem('bk_school_logo') || '';
   const logo = (schoolLogo && String(schoolLogo).indexOf('data:image/') === 0) ? String(schoolLogo) : '';
-  const cardsHtml = students.map((s) => {
+  schoolAddress = schoolAddress || SCHOOL_ADDRESS || localStorage.getItem('bk_school_address') || '';
+
+  const pairsHtml = students.map((s) => {
     const code = (s.Barcode || '').toString();
     const qrDataUrl = makeQrDataUrl(code, 6, 2);
     const foto = (s.Foto && String(s.Foto).indexOf('data:image/') === 0) ? String(s.Foto) : '';
     return `
-    <div class="card">
-      <div class="card-head">
-        ${logo ? `<span class="card-logo"></span>` : ''}
-        <div class="card-headtext">
-          ${schoolName ? `<div class="card-school">${safe(schoolName)}</div>` : ''}
-          <div class="card-title">KARTU PELAJAR &middot; ABSENSI QR${schoolYear ? ' &middot; TA ' + safe(schoolYear) : ''}</div>
+    <div class="pair">
+      <div class="card front">
+        ${CARD_LINES_SVG}${CARD_DOTS_HTML}
+        <div class="school">
+          ${logo ? `<img class="logo" src="${logo}" alt="" />` : ''}
+          <div class="school-name">${safe(schoolName) || 'NAMA SEKOLAH'}</div>
+          ${schoolAddress ? `<div class="school-addr">${safe(schoolAddress)}</div>` : ''}
         </div>
-        ${logo ? `<span class="card-logo-spacer"></span>` : ''}
+        <div class="photo">${foto ? `<img src="${foto}" alt="" />` : `<span>${safe(initials(s.Nama))}</span>`}</div>
+        <div class="nama${String(s.Nama || '').length > 24 ? ' long' : ''}">${safe(s.Nama) || '-'}</div>
+        <div class="nis">NIS : ${safe(s.NIS) || '-'}</div>
+        <table class="info">
+          <tr><td>TTL</td><td>:</td><td>${safe(s.TempatTglLahir) || '-'}</td></tr>
+          <tr><td>Jenis Kelamin</td><td>:</td><td>${safe(s.JenisKelamin) || '-'}</td></tr>
+          <tr><td>Alamat</td><td>:</td><td class="clamp">${safe(s.Alamat) || '-'}</td></tr>
+          <tr><td>Berlaku</td><td>:</td><td>Selama menjadi siswa</td></tr>
+        </table>
+        ${CARD_WAVE_SVG}
       </div>
-      <div class="card-body">
-        <div class="card-photo">${foto ? `<img src="${foto}" alt="" />` : `<span>${safe(initials(s.Nama))}</span>`}</div>
-        <div class="card-info">
-          <div class="card-nama">${safe(s.Nama) || '-'}</div>
-          <div class="card-meta">Kelas <b>${safe(s.Kelas) || '-'}</b></div>
-          <div class="card-meta">NIS <b>${safe(s.NIS) || '-'}</b></div>
+      <div class="card back">
+        ${CARD_LINES_SVG}${CARD_DOTS_HTML}
+        <div class="rules-title">TATA TERTIB SISWA</div>
+        <ol class="rules">${CARD_RULES.map(r => `<li>${r}</li>`).join('')}</ol>
+        <div class="qrwrap">
+          ${qrDataUrl ? `<img class="qr" src="${qrDataUrl}" alt="QR" />` : `<div class="qr qr--fail">QR gagal dibuat</div>`}
+          <div class="qrcode">${safe(code)}${schoolYear ? ' &middot; TA ' + safe(schoolYear) : ''}</div>
         </div>
-        <div class="card-qrbox">
-          ${qrDataUrl ? `<img class="card-qr" src="${qrDataUrl}" alt="QR" />` : `<div class="card-qr card-qr--fail">QR gagal</div>`}
-          <div class="card-code">${safe(code)}</div>
-        </div>
+        ${CARD_WAVE_SVG}
       </div>
     </div>`;
   }).join('');
 
-  w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Cetak Kartu QR Siswa</title>
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Cetak Kartu QR Siswa</title>
     <style>
       @page{ size:A4; margin:8mm; }
       *{ box-sizing:border-box; -webkit-print-color-adjust:exact; print-color-adjust:exact; }
-      body{ font-family:Arial, Helvetica, sans-serif; margin:0; padding:10px; background:#e9edf1; }
-      .sheet{ display:flex; flex-wrap:wrap; gap:4mm; }
+      body{ font-family:'Poppins','Segoe UI',Arial,Helvetica,sans-serif; margin:0; padding:10px; background:#eef1f5; color:#1b1f27; }
+      .sheet{ display:flex; flex-direction:column; align-items:center; gap:4mm; }
+      .pair{ display:flex; gap:2mm; page-break-inside:avoid; break-inside:avoid; }
       .card{
-        width:85.6mm; height:53.98mm; border:1px solid #2F6F63; border-radius:3mm; background:#fff;
-        display:flex; flex-direction:column; overflow:hidden; page-break-inside:avoid; break-inside:avoid;
+        position:relative; width:54mm; height:85.6mm; background:#fff; border:.25mm solid #d5dbe2; border-radius:2.2mm;
+        overflow:hidden; text-align:center;
       }
-      .card-head{ background:#2F6F63; color:#fff; text-align:center; padding:1.6mm 3mm 1.4mm; display:flex; align-items:center; gap:2mm; }
-      .card-headtext{ flex:1; min-width:0; }
-      .card-logo{ width:9mm; height:9mm; background:#fff ${logo ? `url("${logo}")` : ''} center/80% no-repeat; border-radius:50%; flex-shrink:0; display:block; }
-      .card-logo-spacer{ width:9mm; flex-shrink:0; }
-      .card-school{ font-size:11px; font-weight:700; text-transform:uppercase; line-height:1.15; }
-      .card-title{ font-size:7px; font-weight:600; letter-spacing:.4px; opacity:.85; margin-top:.4mm; }
-      .card-body{ flex:1; min-height:0; display:flex; align-items:center; gap:2.5mm; padding:2mm 3mm; }
-      .card-photo{
-        width:21mm; height:28mm; flex-shrink:0; border:1px solid #2F6F63; border-radius:1.5mm; background:#EAF3F1;
-        overflow:hidden; display:flex; align-items:center; justify-content:center; font-size:18px; font-weight:700; color:#2F6F63;
-      }
-      .card-photo img{ width:100%; height:100%; object-fit:cover; object-position:center top; display:block; }
-      .card-info{ min-width:0; flex:1; }
-      .card-nama{ font-size:13.5px; font-weight:800; color:#16211c; line-height:1.2; word-break:break-word; }
-      .card-meta{ font-size:12px; color:#444; margin-top:1.4mm; }
-      .card-meta b{ color:#16211c; }
-      .card-qrbox{ width:22mm; flex-shrink:0; text-align:center; }
-      .card-qr{ width:22mm; height:22mm; display:block; }
-      .card-qr--fail{ display:flex; align-items:center; justify-content:center; font-size:6px; color:#c0392b; border:1px dashed #c0392b; }
-      .card-code{ font-size:6.5px; color:#777; margin-top:.5mm; word-break:break-all; }
-      @media print{ body{ background:#fff; padding:0; } }
+      .card > *{ position:relative; z-index:1; }
+      .card > .bg-lines{ position:absolute; z-index:0; inset:0; width:100%; height:100%; }
+      .wave{ position:absolute !important; left:0; bottom:0; width:100%; height:12.5mm; display:block; }
+      .dots{ position:absolute !important; right:2.6mm; top:30mm; width:3.6mm; display:grid; grid-template-columns:repeat(2,1fr); gap:1mm 1mm; z-index:2 !important; }
+      .dots i{ width:1mm; height:1mm; border-radius:50%; background:#1F5A45; display:block; }
+
+      /* DEPAN */
+      .school{ padding:3.2mm 3mm 0; }
+      .logo{ height:9mm; max-width:12mm; object-fit:contain; display:block; margin:0 auto 1mm; }
+      .school-name{ font-size:7.6pt; font-weight:800; color:#1F3B73; text-transform:uppercase; line-height:1.15; }
+      .school-addr{ font-size:4.6pt; color:#4b5563; line-height:1.25; margin-top:.5mm; }
+      .photo{ width:21mm; height:28mm; margin:2.2mm auto 0; border-radius:.8mm; background:#dfe6ee; overflow:hidden;
+              display:flex; align-items:center; justify-content:center; font-size:20pt; font-weight:700; color:#1F3B73; }
+      .photo img{ width:100%; height:100%; object-fit:cover; object-position:center top; display:block; }
+      .nama{ font-size:8.4pt; font-weight:800; text-transform:uppercase; line-height:1.15; margin:1.8mm 3mm 0; word-break:break-word; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+      .nama.long{ font-size:6.6pt; }
+      .nis{ font-size:6.4pt; color:#4b5563; margin-top:.6mm; }
+      .info{ margin:1.3mm auto 0; border-collapse:collapse; text-align:left; max-width:46mm; }
+      .info td{ font-size:4.7pt; line-height:1.3; vertical-align:top; padding:0 .4mm 0 0; color:#1b1f27; }
+      .info td:first-child{ font-weight:700; white-space:nowrap; width:13mm; }
+      .info td:nth-child(2){ width:2mm; }
+      .info .clamp{ display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+
+      /* BELAKANG */
+      .rules-title{ font-size:8.6pt; font-weight:800; color:#1F3B73; margin:4.6mm 0 0; }
+      .rules{ text-align:left; margin:2.4mm 6.4mm 0 7mm; padding:0 0 0 3mm; font-size:5.2pt; line-height:1.32; color:#1b1f27; }
+      .rules li{ margin-bottom:.9mm; }
+      .qrwrap{ margin-top:4mm; }
+      .qr{ width:31mm; height:31mm; display:block; margin:0 auto; }
+      .qr--fail{ display:flex !important; align-items:center; justify-content:center; font-size:6pt; color:#c0392b; border:1px dashed #c0392b; }
+      .qrcode{ font-size:4.6pt; color:#6b7280; margin-top:.4mm; word-break:break-all; padding:0 4mm; }
+
+      @media print{ body{ background:#fff; padding:0; } .sheet{ align-items:flex-start; } }
     </style></head><body>
-    <div class="sheet">${cardsHtml}</div>
+    <div class="sheet">${pairsHtml}</div>
     <script>
-      window.onload = function(){ setTimeout(function(){ window.print(); }, 450); };
+      window.onload = function(){ setTimeout(function(){ window.print(); }, 500); };
     <\/script>
-    </body></html>`);
-  w.document.close();
+    </body></html>`;
 }
 
 
@@ -3986,6 +4043,11 @@ function openSettings(){
         <input type="text" id="settingsSchoolYear" value="${escapeHtml(SCHOOL_YEAR)}" placeholder="Contoh: 2025/2026" />
       </div>
       <div class="field full" style="margin-bottom:12px">
+        <label>Alamat Sekolah</label>
+        <input type="text" id="settingsSchoolAddress" value="${escapeHtml(SCHOOL_ADDRESS)}" placeholder="Contoh: Jl. Raya Selatan No. 113, Jakarta Selatan" />
+        <p class="muted" style="margin-top:4px;font-size:11.5px">Tampil di bawah nama sekolah pada kartu pelajar QR.</p>
+      </div>
+      <div class="field full" style="margin-bottom:12px">
         <label>Kota / Tempat Tanda Tangan</label>
         <input type="text" id="settingsSchoolCity" value="${escapeHtml(SCHOOL_CITY)}" placeholder="Contoh: Sragi" />
         <p class="muted" style="margin-top:4px;font-size:11.5px">Dipakai di kaki laporan cetak, contoh: “Sragi, 15 September 2026”.</p>
@@ -4082,6 +4144,7 @@ function openSettings(){
     const name = $('#settingsSchoolName').value.trim();
     const year = $('#settingsSchoolYear').value.trim();
     const city = $('#settingsSchoolCity').value.trim();
+    const address = $('#settingsSchoolAddress').value.trim();
     const bkName = $('#settingsBkName').value.trim();
     const bkNip = $('#settingsBkNip').value.trim();
     const logo = pendingLogoDataUrl || '';
@@ -4090,9 +4153,10 @@ function openSettings(){
     btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Menyimpan...';
     try{
       await adapter.saveSettings({ NamaSekolah: name, TahunPelajaran: year, LogoSekolah: logo,
-        KotaSekolah: city, NamaGuruBK: bkName, NipGuruBK: bkNip });
+        KotaSekolah: city, AlamatSekolah: address, NamaGuruBK: bkName, NipGuruBK: bkNip });
       SCHOOL_NAME = name; SCHOOL_YEAR = year; SCHOOL_LOGO = logo;
-      SCHOOL_CITY = city; SCHOOL_BK_NAME = bkName; SCHOOL_BK_NIP = bkNip;
+      SCHOOL_CITY = city; SCHOOL_ADDRESS = address; SCHOOL_BK_NAME = bkName; SCHOOL_BK_NIP = bkNip;
+      localStorage.setItem('bk_school_address', SCHOOL_ADDRESS);
       localStorage.setItem('bk_school_city', SCHOOL_CITY);
       localStorage.setItem('bk_school_bk_name', SCHOOL_BK_NAME);
       localStorage.setItem('bk_school_bk_nip', SCHOOL_BK_NIP);
